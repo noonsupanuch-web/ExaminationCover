@@ -121,7 +121,7 @@
         .dotted-line {
             border-bottom: 1.5px dotted #000;
             display: inline-block;
-            line-height: 0.8;
+            line-height: 1;
             margin: 0 4px;
             vertical-align: baseline;
         }
@@ -450,6 +450,58 @@
                         })).catch(err => console.error('Log failed:', err));
                     }
                 },
+
+                // สั่งพิมพ์เอกสารทันทีโดยไม่รอการบันทึกฐานข้อมูล
+                handlePrint() {
+                    this.logActionInBackground('พิมพ์ / PDF');
+                    try {
+                        window.print();
+                    } catch (error) {
+                        console.error('Print Error:', error);
+                        this.showToast('ไม่สามารถเปิดหน้าต่างพิมพ์ได้ กรุณาใช้ปุ่มดาวน์โหลด PDF โดยตรง');
+                    }
+                },
+
+                // โคลนหน้ากระดาษแบบคงค่าข้อความจริงทุกบรรทัด และตัดแอตทริบิวต์ Alpine ออกเพื่อกันข้อมูลหาย
+                buildStaticPageClone(sourcePage) {
+                    const clone = sourcePage.cloneNode(true);
+                    const origNodes = sourcePage.querySelectorAll('*');
+                    const cloneNodes = clone.querySelectorAll('*');
+                    const nodesToRemove = [];
+
+                    for (let i = 0; i < origNodes.length; i++) {
+                        const origEl = origNodes[i];
+                        const cloneEl = cloneNodes[i];
+                        if (!cloneEl) continue;
+
+                        // ลบองค์ประกอบที่ซ่อนอยู่ (เช่น โลโก้ที่ปิดการแสดงผล) และแท็ก template
+                        const isHidden = window.getComputedStyle(origEl).display === 'none';
+                        if (isHidden || origEl.tagName === 'TEMPLATE') {
+                            nodesToRemove.push(cloneEl);
+                            continue;
+                        }
+
+                        // ลบแอตทริบิวต์ของ Alpine.js เพื่อไม่ให้ประมวลผลซ้ำจนค่า room.className / room.amount หาย
+                        Array.from(cloneEl.attributes).forEach(attr => {
+                            if (attr.name.startsWith('x-') || attr.name.startsWith(':') || attr.name.startsWith('@')) {
+                                cloneEl.removeAttribute(attr.name);
+                            }
+                        });
+                    }
+
+                    nodesToRemove.forEach(el => {
+                        if (el.parentNode) el.parentNode.removeChild(el);
+                    });
+
+                    Array.from(clone.attributes).forEach(attr => {
+                        if (attr.name.startsWith('x-') || attr.name.startsWith(':') || attr.name.startsWith('@')) {
+                            clone.removeAttribute(attr.name);
+                        }
+                    });
+                    clone.setAttribute('x-ignore', '');
+                    return clone;
+                },
+
                 // โหลดประวัติการใช้งานล่าสุดจาก Google Sheets
                 async refreshAdminLogs() {
                     if (!window.fetchExamLogs) return;
@@ -469,7 +521,7 @@
                     }
                 },
 
-                // สร้างและดาวน์โหลดไฟล์ PDF แนวนอน (A4) โดยตรง รองรับหลายห้องและใช้ได้แม้หน้าต่างพิมพ์ถูกบล็อก
+                // สร้างและดาวน์โหลดไฟล์ PDF แนวนอน (A4) โดยตรง ให้ตรงกับหน้าตัวอย่างทุกบรรทัด 100%
                 async downloadPdf() {
                     if (this.isGeneratingPdf) return;
 
@@ -481,22 +533,21 @@
                     this.isGeneratingPdf = true;
                     this.logActionInBackground('ดาวน์โหลด PDF');
 
-                    // สร้างพื้นที่พักสำหรับจับภาพทีละหน้า ป้องกันปัญหาภาพแหว่งเมื่อเลื่อนหน้าจอ
+                    // สร้างพื้นที่พักไว้นอก <body> (บน <html>) พร้อมใส่ x-ignore เพื่อไม่ให้ Alpine รีเรนเดอร์ข้อมูลซ้ำ
                     const stage = document.createElement('div');
+                    stage.setAttribute('x-ignore', '');
                     stage.style.position = 'fixed';
-                    stage.style.left = '0';
+                    stage.style.left = '-10000px';
                     stage.style.top = '0';
-                    stage.style.width = '297mm';
-                    stage.style.height = '210mm';
                     stage.style.overflow = 'hidden';
                     stage.style.background = '#ffffff';
                     stage.style.color = '#000000';
                     stage.style.fontFamily = "'TH Sarabun New', 'TH Sarabun PSK', 'Sarabun', sans-serif";
-                    stage.style.zIndex = '9998';
                     stage.style.pointerEvents = 'none';
-                    document.body.appendChild(stage);
+                    document.documentElement.appendChild(stage);
 
                     try {
+                        await this.$nextTick();
                         if (document.fonts && document.fonts.ready) {
                             await document.fonts.ready;
                         }
@@ -514,8 +565,18 @@
                         }
 
                         for (let i = 0; i < pages.length; i++) {
+                            const pageWidth = Math.round(pages[i].offsetWidth) || 1123;
+                            const pageHeight = Math.round(pages[i].offsetHeight) || 794;
+
                             stage.innerHTML = '';
-                            const clone = pages[i].cloneNode(true);
+                            stage.style.width = `${pageWidth}px`;
+                            stage.style.height = `${pageHeight}px`;
+
+                            const clone = this.buildStaticPageClone(pages[i]);
+                            clone.style.width = `${pageWidth}px`;
+                            clone.style.height = `${pageHeight}px`;
+                            clone.style.minHeight = `${pageHeight}px`;
+                            clone.style.maxHeight = `${pageHeight}px`;
                             clone.style.margin = '0';
                             clone.style.boxShadow = 'none';
                             clone.style.transform = 'none';
@@ -527,11 +588,15 @@
                             const canvas = await window.html2canvas(clone, {
                                 scale: 2,
                                 useCORS: true,
+                                allowTaint: true,
                                 backgroundColor: '#ffffff',
                                 logging: false,
                                 scrollX: 0,
                                 scrollY: 0,
-                                windowWidth: Math.max(document.documentElement.clientWidth, 1280)
+                                width: pageWidth,
+                                height: pageHeight,
+                                windowWidth: pageWidth,
+                                windowHeight: pageHeight
                             });
 
                             const imgData = canvas.toDataURL('image/jpeg', 0.95);
@@ -559,16 +624,6 @@
                     }
                 },
 
-                // เปิด-ปิด หน้าต่างประวัติการใช้งาน (Admin)
-                toggleAdminModal() {
-                    this.showAdminModal = !this.showAdminModal;
-                    if (this.showAdminModal && !this.unsubscribeAdmin && window.subscribeExamLogs) {
-                        this.unsubscribeAdmin = window.subscribeExamLogs((data) => {
-                            this.adminLogs = data;
-                        });
-                    }
-                },
-
                 // ส่งออกเป็นไฟล์ Word (.doc) แนวนอน แยกหน้าแต่ละห้อง (ไม่รอการบันทึกฐานข้อมูล)
                 exportWord() {
                     this.logActionInBackground('ส่งออก Word');
@@ -581,6 +636,7 @@
                     .text-center { text-align: center; }
                     .text-red-600 { color: #dc2626; }
                     .font-bold { font-weight: bold; }
+                    .dotted-line { border-bottom: 1.5px dotted #000; display: inline-block; }
                     </style></head><body><div class='Section1'>`;
                     
                     const postHtml = "</div></body></html>";
@@ -588,7 +644,8 @@
                     const pages = document.querySelectorAll('#export-content .a4-page');
                     let content = '';
                     pages.forEach((page, index) => {
-                        content += page.innerHTML;
+                        const cleanClone = this.buildStaticPageClone(page);
+                        content += cleanClone.innerHTML;
                         if (index < pages.length - 1) {
                             content += `<br clear="all" style="page-break-before:always" />`;
                         }
@@ -942,41 +999,41 @@
                         </div>
 
                         <!-- ส่วนสรุปยอดนักเรียน -->
-                        <div class="flex justify-center flex-wrap gap-x-10 gap-y-1 font-bold leading-[1.25]" :style="'font-size: ' + fontSizes.summary + 'pt'">
-                            <div>จำนวนนักเรียนทั้งหมด<span class="dotted-line w-dot-num"></span>คน</div>
-                            <div>เข้าสอบ<span class="dotted-line w-dot-num"></span>คน</div>
-                            <div>ขาดสอบ<span class="dotted-line w-dot-num"></span>คน</div>
+                        <div class="flex justify-center flex-wrap gap-x-10 gap-y-1 font-bold leading-[1.28]" :style="'font-size: ' + fontSizes.summary + 'pt'">
+                            <div class="whitespace-nowrap">จำนวนนักเรียนทั้งหมด<span class="dotted-line w-dot-num">&nbsp;</span>คน</div>
+                            <div class="whitespace-nowrap">เข้าสอบ<span class="dotted-line w-dot-num">&nbsp;</span>คน</div>
+                            <div class="whitespace-nowrap">ขาดสอบ<span class="dotted-line w-dot-num">&nbsp;</span>คน</div>
                         </div>
 
                         <!-- รายชื่อผู้ขาดสอบ 2 คอลัมน์ (1-6) -->
-                        <div class="flex pl-[20px] font-bold leading-[1.25]" :style="'font-size: ' + fontSizes.absent + 'pt'">
+                        <div class="flex pl-[20px] font-bold leading-[1.28]" :style="'font-size: ' + fontSizes.absent + 'pt'">
                             <div class="w-44 shrink-0">รายชื่อผู้ขาดสอบ</div>
                             <div class="flex-1 grid grid-cols-2 gap-y-2 gap-x-6 font-normal">
-                                <div>1 <span class="dotted-line w-dot-name"></span></div>
-                                <div>2 <span class="dotted-line w-dot-name"></span></div>
-                                <div>3 <span class="dotted-line w-dot-name"></span></div>
-                                <div>4 <span class="dotted-line w-dot-name"></span></div>
-                                <div>5 <span class="dotted-line w-dot-name"></span></div>
-                                <div>6 <span class="dotted-line w-dot-name"></span></div>
+                                <div class="whitespace-nowrap">1 <span class="dotted-line w-dot-name">&nbsp;</span></div>
+                                <div class="whitespace-nowrap">2 <span class="dotted-line w-dot-name">&nbsp;</span></div>
+                                <div class="whitespace-nowrap">3 <span class="dotted-line w-dot-name">&nbsp;</span></div>
+                                <div class="whitespace-nowrap">4 <span class="dotted-line w-dot-name">&nbsp;</span></div>
+                                <div class="whitespace-nowrap">5 <span class="dotted-line w-dot-name">&nbsp;</span></div>
+                                <div class="whitespace-nowrap">6 <span class="dotted-line w-dot-name">&nbsp;</span></div>
                             </div>
                         </div>
 
                         <!-- ส่วนลายเซ็นกรรมการคุมสอบ และข้อมูลครูผู้สอน -->
                         <div class="flex justify-between items-end px-5 gap-4">
-                            <div class="space-y-3 font-bold leading-[1.25] shrink-0" :style="'font-size: ' + fontSizes.proctor + 'pt'">
-                                <div>
-                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign"></span>
+                            <div class="space-y-3 font-bold leading-[1.28] shrink-0" :style="'font-size: ' + fontSizes.proctor + 'pt'">
+                                <div class="whitespace-nowrap">
+                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign">&nbsp;</span>
                                 </div>
-                                <div>
-                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign"></span>
+                                <div class="whitespace-nowrap">
+                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign">&nbsp;</span>
                                 </div>
                             </div>
                             <div class="space-y-1 text-right">
-                                <div class="font-bold leading-[1.2] break-words" :style="'font-size: ' + fontSizes.teacher + 'pt'">
+                                <div class="font-bold leading-[1.22] break-words" :style="'font-size: ' + fontSizes.teacher + 'pt'">
                                     ครูผู้สอน <span x-text="teacherName"></span> โทร. <span x-text="teacherPhone"></span>
                                 </div>
-                                <div class="font-bold leading-[1.15]" :style="'font-size: ' + fontSizes.startItemLabel + 'pt'">
-                                    เริ่มฝน ตั้งแต่ข้อที่ <span :style="'font-size: ' + fontSizes.startItemNum + 'pt'"><span x-text="startItem"></span>-<span x-text="endItem"></span></span>
+                                <div class="font-bold leading-[1.2]" :style="'font-size: ' + fontSizes.startItemLabel + 'pt'">
+                                    เริ่มฝน ตั้งแต่ข้อที่ <span class="align-baseline" :style="'font-size: ' + fontSizes.startItemNum + 'pt'"><span x-text="startItem"></span>-<span x-text="endItem"></span></span>
                                 </div>
                             </div>
                         </div>
