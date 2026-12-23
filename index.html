@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ระบบสร้างใบปะหน้าข้อสอบ</title>
+    <!-- โหลด Tailwind CSS และ Alpine.js -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <!-- โหลดไลบรารีสำหรับสร้างและดาวน์โหลดไฟล์ PDF โดยตรง -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    
+    <!-- เชื่อมต่อ Google Apps Script Web App สำหรับบันทึกและดึงประวัติการใช้งานจาก Google Sheets -->
+    <script>
+        window.APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzXxkXYznjL90W04Kb_RClpmVjdiu-DGvhqW5xc81hjh_Okb_QnjLWVtbubCm3gb0BtWQ/exec';
+
+        // ฟังก์ชันเรียกใช้งาน Google Apps Script (รองรับทั้ง google.script.run และ fetch ผ่าน URL)
+        window.callAppsScript = async function(action, payload = null) {
+            if (typeof google !== 'undefined' && google.script && google.script.run) {
+                return new Promise((resolve, reject) => {
+                    const runner = google.script.run
+                        .withSuccessHandler(resolve)
+                        .withFailureHandler(reject);
+                    if (payload !== null) {
+                        runner[action](payload);
+                    } else {
+                        runner[action]();
+                    }
+                });
+            }
+
+            const readActions = ['getExamLogs', 'getExamPresets', 'ping'];
+            let response;
+            if (readActions.includes(action)) {
+                const url = `${window.APPS_SCRIPT_URL}?action=${encodeURIComponent(action)}&t=${Date.now()}`;
+                response = await fetch(url, { method: 'GET', redirect: 'follow' });
+            } else {
+                // ส่งแบบ text/plain เพื่อหลีกเลี่ยง CORS Preflight ของ Google Apps Script
+                response = await fetch(window.APPS_SCRIPT_URL, {
+                    method: 'POST',
+                    redirect: 'follow',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ action, payload })
+                });
+            }
+
+            if (!response.ok) {
+                throw new Error('HTTP_' + response.status);
+            }
+
+            const text = await response.text();
+            try {
+                return JSON.parse(text);
+            } catch (_) {
+                throw new Error('API_NOT_JSON');
+            }
+        };
+
+        // บันทึกประวัติการใช้งานลง Google Sheets (ทำงานเบื้องหลัง ไม่บล็อกการพิมพ์)
+        window.saveExamLog = async function(logData) {
+            try {
+                return await window.callAppsScript('saveExamLog', logData);
+            } catch (error) {
+                console.error('Error saving log to Google Sheets:', error);
+                return { success: false, error: error.message };
+            }
+        };
+
+        // ดึงประวัติการใช้งานทั้งหมดจาก Google Sheets
+        window.fetchExamLogs = async function() {
+            try {
+                const res = await window.callAppsScript('getExamLogs');
+                if (res && res.success && Array.isArray(res.logs)) {
+                    return res.logs;
+                }
+                return [];
+            } catch (error) {
+                console.error('Error fetching logs from Google Sheets:', error);
+                return [];
+            }
+        };
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Sarabun:wght@400;700&display=swap');
+        
+        body {
+            font-family: 'TH Sarabun New', 'TH Sarabun PSK', 'Sarabun', sans-serif;
+            margin: 0;
+            color: #000;
+        }
+
+        /* กำหนดขนาดกระดาษ A4 แนวนอน (297mm x 210mm) */
+        .a4-page {
+            width: 297mm;
+            height: 210mm;
+            min-height: 210mm;
+            max-height: 210mm;
+            background: white;
+            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
+            position: relative;
+            flex-shrink: 0;
+            overflow: hidden;
+            box-sizing: border-box;
+        }
+
+        /* พื้นที่เนื้อหาภายในกระดาษ จัดกระจายแนวตั้งให้พอดีหน้า */
+        .full-page {
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            position: relative;
+            padding: 10mm 14mm;
+            box-sizing: border-box;
+        }
+
+        /* เส้นประสำหรับกรอกข้อมูลด้วยมือ */
+        .dotted-line {
+            border-bottom: 1.5px dotted #000;
+            display: inline-block;
+            line-height: 0.8;
+            margin: 0 4px;
+            vertical-align: baseline;
+        }
+
+        .w-dot-num { width: 55px; }
+        .w-dot-name { width: 205px; max-width: 78%; }
+        .w-dot-sign { width: 185px; }
+
+        /* ตำแหน่งโลโก้โรงเรียนมุมซ้ายบน */
+        .logo-img {
+            height: auto;
+            max-height: 120px;
+            object-fit: contain;
+            position: absolute;
+            left: 12mm;
+            top: 9mm;
+            z-index: 2;
+        }
+
+        /* แถบเลื่อนแบบกำหนดเอง */
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: #f1f1f1; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #c1c1c1; border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #a8a8a8; }
+
+        /* ตั้งค่าการพิมพ์ A4 แนวนอน แยก 1 ห้องต่อ 1 แผ่น */
+        @media print {
+            @page { size: A4 landscape; margin: 0; }
+            html, body {
+                background: #fff !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                display: block !important;
+                overflow: visible !important;
+                width: 297mm !important;
+                height: auto !important;
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+            }
+            .a4-page { 
+                box-shadow: none !important; 
+                border: none !important; 
+                width: 297mm !important; 
+                height: 209mm !important;
+                min-height: 209mm !important;
+                max-height: 209mm !important;
+                overflow: hidden !important;
+                margin: 0 !important;
+                page-break-inside: avoid !important;
+                break-inside: avoid !important;
+                page-break-after: always !important;
+                break-after: page !important;
+            }
+            .a4-page:last-child {
+                page-break-after: auto !important;
+                break-after: auto !important;
+            }
+            .no-print { display: none !important; }
+            .print-area {
+                display: block !important;
+                width: 100% !important;
+                height: auto !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                overflow: visible !important;
+            }
+            #export-content { display: block !important; gap: 0 !important; }
+        }
+    </style>
+    
+    <script>
+        function examApp() {
+            return {
+                // ข้อมูลโลโก้โรงเรียน (ค่าเริ่มต้นใช้สัญลักษณ์ SVG เพื่อรองรับการสร้าง PDF แบบออฟไลน์และไม่ติด CORS)
+                logoUrl: '',
+                hasCustomLogo: false,
+                logoWidth: 85,
+                showLogo: true,
+                statusMessage: '',
+                isGeneratingPdf: false,
+                showFontControls: true,
+                // ค่าเริ่มต้นขนาดตัวอักษรแต่ละบรรทัด (หน่วย pt)
+                defaultFontSizes: {
+                    line1: 32,
+                    line2: 32,
+                    line3: 32,
+                    line4: 38,
+                    line5: 38,
+                    summary: 18,
+                    absent: 18,
+                    proctor: 18,
+                    teacher: 22,
+                    startItemLabel: 24,
+                    startItemNum: 40,
+                    remark: 24
+                },
+                // ขนาดตัวอักษรปัจจุบันที่ปรับแก้ได้ทีละบรรทัด
+                fontSizes: {
+                    line1: 32,
+                    line2: 32,
+                    line3: 32,
+                    line4: 38,
+                    line5: 38,
+                    summary: 18,
+                    absent: 18,
+                    proctor: 18,
+                    teacher: 22,
+                    startItemLabel: 24,
+                    startItemNum: 40,
+                    remark: 24
+                },
+                // รายการควบคุมขนาดตัวอักษรทีละบรรทัด
+                fontSizeItems: [
+                    { key: 'line1', label: 'บรรทัด 1: แบบทดสอบ / ภาคเรียน', min: 14, max: 52 },
+                    { key: 'line2', label: 'บรรทัด 2: วิชา / รหัสวิชา', min: 14, max: 52 },
+                    { key: 'line3', label: 'บรรทัด 3: ชั้น ม. / จำนวนฉบับ', min: 14, max: 52 },
+                    { key: 'line4', label: 'บรรทัด 4: สอบวันที่', min: 16, max: 58 },
+                    { key: 'line5', label: 'บรรทัด 5: เวลาสอบ', min: 16, max: 58 },
+                    { key: 'summary', label: 'บรรทัด 6: สรุปยอดนักเรียน', min: 12, max: 30 },
+                    { key: 'absent', label: 'บรรทัด 7: รายชื่อผู้ขาดสอบ (1-6)', min: 12, max: 28 },
+                    { key: 'proctor', label: 'บรรทัด 8: กรรมการคุมสอบ', min: 12, max: 28 },
+                    { key: 'teacher', label: 'บรรทัด 9: ครูผู้สอน / เบอร์โทร', min: 14, max: 34 },
+                    { key: 'startItemLabel', label: 'บรรทัด 10: ข้อความ "เริ่มฝน ตั้งแต่ข้อที่"', min: 14, max: 38 },
+                    { key: 'startItemNum', label: 'บรรทัด 10: ตัวเลขข้อที่เริ่มฝน', min: 18, max: 60 },
+                    { key: 'remark', label: 'บรรทัด 11: หมายเหตุท้ายกระดาษ', min: 14, max: 40 }
+                ],
+
+                // ข้อมูลเริ่มต้นของแบบฟอร์ม
+                examType: 'ปลายภาค',
+                term: '1/2569',
+                subjectName: 'คณิตศาสตร์เพิ่มเติม 3',
+                subjectCode: 'ค 32201',
+                
+                // รองรับหลายห้องสอบ
+                rooms: [
+                    { className: '5/5', amount: '35' }
+                ],
+
+                examDateRaw: '2026-09-02',
+                startTime: '10:00',
+                endTime: '11:00',
+                teacherName: 'นางสาวศุภนุช มะณีศรี',
+                teacherPhone: '0646195645',
+                startItem: '51',
+                endItem: '70',
+                remarkText: 'มีคำตอบทุกข้อ ให้นักเรียนฝนครบทุกข้อห้ามเว้นว่างคำตอบ',
+
+                // สถานะหน้าต่าง Admin
+                showAdminModal: false,
+                adminLogs: [],
+                isLoadingLogs: false,
+
+                // แสดงข้อความแจ้งเตือนชั่วคราวแทนการใช้ alert()
+                showToast(msg) {
+                    this.statusMessage = msg;
+                    setTimeout(() => {
+                        if (this.statusMessage === msg) this.statusMessage = '';
+                    }, 3000);
+                },
+
+                // ปรับขนาดตัวอักษรเฉพาะบรรทัดทีละ 1 pt
+                stepFontSize(key, delta, min, max) {
+                    const current = Number(this.fontSizes[key]) || this.defaultFontSizes[key];
+                    this.fontSizes[key] = Math.min(max, Math.max(min, current + delta));
+                },
+
+                // ปรับขนาดตัวอักษรทุกบรรทัดพร้อมกัน
+                adjustAllFonts(delta) {
+                    this.fontSizeItems.forEach(item => {
+                        const current = Number(this.fontSizes[item.key]) || this.defaultFontSizes[item.key];
+                        this.fontSizes[item.key] = Math.min(item.max, Math.max(item.min, current + delta));
+                    });
+                },
+
+                // รีเซ็ตขนาดตัวอักษรทุกบรรทัดกลับเป็นค่าเริ่มต้น
+                resetFontSizes() {
+                    this.fontSizes = { ...this.defaultFontSizes };
+                    this.showToast('รีเซ็ตขนาดตัวอักษรเป็นค่าเริ่มต้นแล้ว');
+                },
+
+                // คำนวณและปรับขนาดตัวอักษรทุกบรรทัดให้พอดีกับความสูงหน้ากระดาษ A4 อัตโนมัติ
+                autoFitPage() {
+                    this.$nextTick(() => {
+                        const firstPage = document.querySelector('#export-content .a4-page .full-page');
+                        if (!firstPage) return;
+
+                        // วัดความสูงจริงของเนื้อหาเทียบกับพื้นที่ว่างภายในหน้ากระดาษ
+                        const availableHeight = firstPage.clientHeight;
+                        const contentHeight = firstPage.scrollHeight;
+
+                        if (contentHeight > availableHeight) {
+                            const ratio = (availableHeight / contentHeight) * 0.96;
+                            this.fontSizeItems.forEach(item => {
+                                const current = Number(this.fontSizes[item.key]) || this.defaultFontSizes[item.key];
+                                const scaled = Math.floor(current * ratio);
+                                this.fontSizes[item.key] = Math.min(item.max, Math.max(item.min, scaled));
+                            });
+                            this.showToast('ย่อขนาดตัวอักษรให้พอดีหน้ากระดาษแล้ว');
+                        } else {
+                            this.showToast('ข้อความทั้งหมดพอดีกับหน้ากระดาษแล้ว');
+                        }
+                    });
+                },
+
+                // อัปโหลดไฟล์รูปภาพโลโก้โรงเรียนจากเครื่องผู้ใช้
+                handleLogoUpload(event) {
+                    const file = event.target.files[0];
+                    if (!file) return;
+
+                    if (!file.type.startsWith('image/')) {
+                        this.showToast('กรุณาเลือกไฟล์รูปภาพเท่านั้น (.png, .jpg, .webp)');
+                        return;
+                    }
+
+                    const reader = new FileReader();
+                    reader.onload = (e) => {
+                        this.logoUrl = e.target.result;
+                        this.hasCustomLogo = true;
+                        this.showLogo = true;
+                        this.showToast('อัปโหลดโลโก้เรียบร้อยแล้ว');
+                    };
+                    reader.onerror = () => {
+                        this.showToast('ไม่สามารถอ่านไฟล์รูปภาพได้');
+                    };
+                    reader.readAsDataURL(file);
+                },
+
+                // รีเซ็ตโลโก้กลับเป็นค่าเริ่มต้น
+                resetLogo() {
+                    this.logoUrl = '';
+                    this.hasCustomLogo = false;
+                    this.logoWidth = 85;
+                    this.showLogo = true;
+                    const input = document.getElementById('logo-upload-input');
+                    if (input) input.value = '';
+                    this.showToast('รีเซ็ตโลโก้เป็นค่าเริ่มต้นแล้ว');
+                },
+
+                // เพิ่มห้องสอบใหม่ (รันเลขห้องถัดไปให้อัตโนมัติถ้าเป็นรูปแบบ X/Y)
+                addRoom() {
+                    const lastRoom = this.rooms[this.rooms.length - 1];
+                    let nextClassName = '';
+                    let nextAmount = lastRoom ? lastRoom.amount : '35';
+
+                    if (lastRoom && lastRoom.className) {
+                        const match = lastRoom.className.match(/^(\d+\/)(\d+)$/);
+                        if (match) {
+                            nextClassName = `${match[1]}${parseInt(match[2], 10) + 1}`;
+                        } else {
+                            nextClassName = lastRoom.className;
+                        }
+                    }
+
+                    this.rooms.push({
+                        className: nextClassName,
+                        amount: nextAmount
+                    });
+                },
+
+                // ลบห้องสอบ (ต้องเหลืออย่างน้อย 1 ห้อง)
+                removeRoom(index) {
+                    if (this.rooms.length > 1) {
+                        this.rooms.splice(index, 1);
+                    }
+                },
+
+                // แปลงวันที่เป็นรูปแบบภาษาไทย (พ.ศ.)
+                get formattedExamDate() {
+                    if (!this.examDateRaw) return '';
+                    const parts = this.examDateRaw.split('-').map(Number);
+                    if (parts.length !== 3) return '';
+                    const year = parts[0] + 543;
+                    const monthIndex = parts[1] - 1;
+                    const day = parts[2];
+                    const months = [
+                        'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
+                        'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'
+                    ];
+                    return `${day} เดือน ${months[monthIndex] || ''} พ.ศ. ${year}`;
+                },
+
+                // คำนวณและจัดรูปแบบเวลาสอบพร้อมระยะเวลา
+                get formattedExamTime() {
+                    if (!this.startTime || !this.endTime) return '';
+                    const [startH, startM] = this.startTime.split(':').map(Number);
+                    const [endH, endM] = this.endTime.split(':').map(Number);
+                    
+                    const startTotalMins = (startH * 60) + startM;
+                    const endTotalMins = (endH * 60) + endM;
+                    let diffMins = endTotalMins - startTotalMins;
+                    if (diffMins < 0) diffMins += 24 * 60; 
+                    
+                    const hours = Math.floor(diffMins / 60);
+                    const mins = diffMins % 60;
+                    
+                    let durationStr = ' ใช้เวลา';
+                    if (hours > 0) durationStr += ` ${hours} ชั่วโมง`;
+                    if (mins > 0) durationStr += ` ${mins} นาที`;
+                    if (hours === 0 && mins === 0) durationStr = '';
+                    
+                    const formatTime = (h, m) => `${h.toString().padStart(2, '0')}.${m.toString().padStart(2, '0')}`;
+                    return `${formatTime(startH, startM)} – ${formatTime(endH, endM)} น.${durationStr}`;
+                },
+
+                // จัดรูปแบบวันเวลาสำหรับตาราง Admin
+                formatLogTime(timestamp) {
+                    if (!timestamp) return '-';
+                    const d = new Date(timestamp);
+                    return d.toLocaleDateString('th-TH') + ' ' + d.toLocaleTimeString('th-TH');
+                },
+
+                // บันทึกประวัติการใช้งานเบื้องหลังโดยไม่บล็อกคำสั่งพิมพ์หรือดาวน์โหลด
+                logActionInBackground(action) {
+                    const roomListText = this.rooms.map(r => r.className || '-').join(', ');
+                    if (window.saveExamLog) {
+                        Promise.resolve(window.saveExamLog({
+                            examType: this.examType,
+                            term: this.term,
+                            subjectName: this.subjectName,
+                            subjectCode: this.subjectCode,
+                            className: roomListText,
+                            roomCount: this.rooms.length,
+                            teacherName: this.teacherName,
+                            teacherPhone: this.teacherPhone,
+                            action
+                        })).catch(err => console.error('Log failed:', err));
+                    }
+                },
+                // โหลดประวัติการใช้งานล่าสุดจาก Google Sheets
+                async refreshAdminLogs() {
+                    if (!window.fetchExamLogs) return;
+                    this.isLoadingLogs = true;
+                    try {
+                        this.adminLogs = await window.fetchExamLogs();
+                    } finally {
+                        this.isLoadingLogs = false;
+                    }
+                },
+
+                // เปิด-ปิด หน้าต่างประวัติการใช้งาน (Admin)
+                toggleAdminModal() {
+                    this.showAdminModal = !this.showAdminModal;
+                    if (this.showAdminModal) {
+                        this.refreshAdminLogs();
+                    }
+                },
+
+                // สร้างและดาวน์โหลดไฟล์ PDF แนวนอน (A4) โดยตรง รองรับหลายห้องและใช้ได้แม้หน้าต่างพิมพ์ถูกบล็อก
+                async downloadPdf() {
+                    if (this.isGeneratingPdf) return;
+
+                    if (typeof window.html2canvas === 'undefined' || typeof window.jspdf === 'undefined') {
+                        this.showToast('ไม่สามารถโหลดเครื่องมือสร้าง PDF ได้ กรุณาตรวจสอบอินเทอร์เน็ตหรือใช้ปุ่มสั่งพิมพ์');
+                        return;
+                    }
+
+                    this.isGeneratingPdf = true;
+                    this.logActionInBackground('ดาวน์โหลด PDF');
+
+                    // สร้างพื้นที่พักสำหรับจับภาพทีละหน้า ป้องกันปัญหาภาพแหว่งเมื่อเลื่อนหน้าจอ
+                    const stage = document.createElement('div');
+                    stage.style.position = 'fixed';
+                    stage.style.left = '0';
+                    stage.style.top = '0';
+                    stage.style.width = '297mm';
+                    stage.style.height = '210mm';
+                    stage.style.overflow = 'hidden';
+                    stage.style.background = '#ffffff';
+                    stage.style.color = '#000000';
+                    stage.style.fontFamily = "'TH Sarabun New', 'TH Sarabun PSK', 'Sarabun', sans-serif";
+                    stage.style.zIndex = '9998';
+                    stage.style.pointerEvents = 'none';
+                    document.body.appendChild(stage);
+
+                    try {
+                        if (document.fonts && document.fonts.ready) {
+                            await document.fonts.ready;
+                        }
+
+                        const { jsPDF } = window.jspdf;
+                        const pdf = new jsPDF({
+                            orientation: 'landscape',
+                            unit: 'mm',
+                            format: 'a4'
+                        });
+
+                        const pages = document.querySelectorAll('#export-content .a4-page');
+                        if (!pages.length) {
+                            throw new Error('ไม่พบหน้าใบปะหน้าข้อสอบ');
+                        }
+
+                        for (let i = 0; i < pages.length; i++) {
+                            stage.innerHTML = '';
+                            const clone = pages[i].cloneNode(true);
+                            clone.style.margin = '0';
+                            clone.style.boxShadow = 'none';
+                            clone.style.transform = 'none';
+                            stage.appendChild(clone);
+
+                            // รอให้เบราว์เซอร์เรนเดอร์หน้าโคลนก่อนจับภาพ
+                            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+                            const canvas = await window.html2canvas(clone, {
+                                scale: 2,
+                                useCORS: true,
+                                backgroundColor: '#ffffff',
+                                logging: false,
+                                scrollX: 0,
+                                scrollY: 0,
+                                windowWidth: Math.max(document.documentElement.clientWidth, 1280)
+                            });
+
+                            const imgData = canvas.toDataURL('image/jpeg', 0.95);
+                            if (i > 0) {
+                                pdf.addPage('a4', 'landscape');
+                            }
+                            pdf.addImage(imgData, 'JPEG', 0, 0, 297, 210, undefined, 'FAST');
+                        }
+
+                        const fileNameSuffix = this.rooms.length === 1
+                            ? (this.rooms[0].className || '1ห้อง').replace(/\//g, '-')
+                            : `${this.rooms.length}ห้อง`;
+                        const safeSubject = (this.subjectName || 'ข้อสอบ').replace(/[\\/:*?"<>|]/g, '_');
+
+                        pdf.save(`ใบปะหน้า_${fileNameSuffix}_${safeSubject}.pdf`);
+                        this.showToast(`ดาวน์โหลด PDF (${pages.length} หน้า) เรียบร้อยแล้ว`);
+                    } catch (error) {
+                        console.error('PDF Generation Error:', error);
+                        this.showToast('เกิดข้อผิดพลาดในการสร้าง PDF กรุณาลองกดปุ่มสั่งพิมพ์แทน');
+                    } finally {
+                        if (stage.parentNode) {
+                            stage.parentNode.removeChild(stage);
+                        }
+                        this.isGeneratingPdf = false;
+                    }
+                },
+
+                // เปิด-ปิด หน้าต่างประวัติการใช้งาน (Admin)
+                toggleAdminModal() {
+                    this.showAdminModal = !this.showAdminModal;
+                    if (this.showAdminModal && !this.unsubscribeAdmin && window.subscribeExamLogs) {
+                        this.unsubscribeAdmin = window.subscribeExamLogs((data) => {
+                            this.adminLogs = data;
+                        });
+                    }
+                },
+
+                // ส่งออกเป็นไฟล์ Word (.doc) แนวนอน แยกหน้าแต่ละห้อง (ไม่รอการบันทึกฐานข้อมูล)
+                exportWord() {
+                    this.logActionInBackground('ส่งออก Word');
+
+                    const preHtml = `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
+                    <head><meta charset='utf-8'><title>ใบปะหน้าข้อสอบ</title>
+                    <style>
+                    @page Section1 { size: 841.9pt 595.3pt; mso-page-orientation: landscape; margin: 0.4in; }
+                    div.Section1 { page: Section1; font-family: 'TH Sarabun New', 'Sarabun', 'Cordia New', sans-serif; }
+                    .text-center { text-align: center; }
+                    .text-red-600 { color: #dc2626; }
+                    .font-bold { font-weight: bold; }
+                    </style></head><body><div class='Section1'>`;
+                    
+                    const postHtml = "</div></body></html>";
+                    
+                    const pages = document.querySelectorAll('#export-content .a4-page');
+                    let content = '';
+                    pages.forEach((page, index) => {
+                        content += page.innerHTML;
+                        if (index < pages.length - 1) {
+                            content += `<br clear="all" style="page-break-before:always" />`;
+                        }
+                    });
+                    
+                    const sourceHTML = preHtml + content + postHtml;
+                    const blob = new Blob(['\ufeff', sourceHTML], { type: 'application/msword' });
+                    const url = URL.createObjectURL(blob);
+                    
+                    const fileNameSuffix = this.rooms.length === 1 
+                        ? (this.rooms[0].className || '1ห้อง').replace('/', '-') 
+                        : `${this.rooms.length}ห้อง`;
+
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = `ใบปะหน้า_${fileNameSuffix}_${this.subjectName}.doc`;
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    URL.revokeObjectURL(url);
+                }
+            }
+        }
+    </script>
+</head>
+
+<body x-data="examApp()" class="flex flex-col md:flex-row h-screen bg-gray-200 overflow-hidden text-gray-900 font-sans">
+
+    <!-- แถบแจ้งเตือนสถานะ (Toast Notification) -->
+    <div x-show="statusMessage" 
+         x-transition
+         style="display: none;"
+         class="fixed bottom-4 right-4 z-[10001] bg-gray-900 text-white text-sm font-semibold px-4 py-2.5 rounded-lg shadow-xl no-print">
+        <span x-text="statusMessage"></span>
+    </div>
+
+    <!-- หน้าจอแสดงสถานะระหว่างสร้างไฟล์ PDF -->
+    <div x-show="isGeneratingPdf"
+         style="display: none;"
+         class="fixed inset-0 z-[10000] bg-gray-900/75 flex flex-col items-center justify-center text-white gap-3 no-print">
+        <div class="w-10 h-10 border-4 border-white/30 border-t-white rounded-full animate-spin"></div>
+        <div class="text-lg font-bold">กำลังสร้างไฟล์ PDF...</div>
+        <div class="text-sm text-gray-200">กรุณารอสักครู่ (<span x-text="rooms.length"></span> หน้า)</div>
+    </div>
+
+    <!-- หน้าต่างแสดงประวัติการใช้งานสำหรับ Admin -->
+    <div x-show="showAdminModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 no-print" style="display: none;" x-transition>
+        <div class="bg-white rounded-xl shadow-2xl w-11/12 md:w-3/4 lg:w-1/2 max-h-[85vh] flex flex-col">
+            <div class="p-4 border-b bg-gray-800 text-white flex justify-between items-center rounded-t-xl">
+                <h2 class="text-lg font-bold flex items-center gap-2">👑 ประวัติการใช้งาน (Google Sheets)</h2>
+                <div class="flex items-center gap-2">
+                    <button @click="refreshAdminLogs()" class="text-xs bg-white/15 hover:bg-white/25 text-white px-2.5 py-1 rounded-lg transition">🔄 รีเฟรช</button>
+                    <button @click="showAdminModal = false" class="text-gray-300 hover:text-white font-bold text-2xl leading-none px-1">&times;</button>
+                </div>
+            </div>
+            <div class="p-0 flex-1 overflow-auto bg-gray-50">
+                <div x-show="isLoadingLogs" class="p-8 text-center text-gray-500 text-sm">กำลังโหลดข้อมูลจาก Google Sheets...</div>
+                <table x-show="!isLoadingLogs" class="w-full text-left border-collapse text-sm">
+                    <thead>
+                        <tr class="bg-gray-200 text-gray-700 sticky top-0 shadow-sm">
+                            <th class="p-3 font-bold border-b">วัน/เวลา</th>
+                            <th class="p-3 font-bold border-b">ครูผู้ใช้งาน</th>
+                            <th class="p-3 font-bold border-b">วิชา</th>
+                            <th class="p-3 font-bold border-b">ชั้น ม.</th>
+                            <th class="p-3 font-bold border-b">การดำเนินการ</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <template x-for="log in adminLogs" :key="log.id">
+                            <tr class="border-b hover:bg-white transition">
+                                <td class="p-3 text-gray-600" x-text="log.dateTimeText || formatLogTime(log.timestamp)"></td>
+                                <td class="p-3 font-semibold text-gray-800" x-text="log.teacherName"></td>
+                                <td class="p-3 text-gray-700">
+                                    <span x-text="log.examType"></span> - <span x-text="log.subjectName"></span>
+                                </td>
+                                <td class="p-3 text-gray-700" x-text="log.className"></td>
+                                <td class="p-3">
+                                    <span class="px-2 py-1 rounded text-xs font-bold" 
+                                          :class="(log.action || '').includes('PDF') || (log.action || '').includes('พิมพ์') ? 'bg-green-100 text-green-700' : 'bg-blue-100 text-blue-700'"
+                                          x-text="log.action"></span>
+                                </td>
+                            </tr>
+                        </template>
+                        <tr x-show="adminLogs.length === 0">
+                            <td colspan="5" class="p-8 text-center text-gray-400">ยังไม่มีประวัติการใช้งาน</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="p-4 border-t text-right bg-white rounded-b-xl">
+                <button @click="showAdminModal = false" class="bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-2 px-6 rounded-lg transition">
+                    ปิดหน้าต่าง
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- แถบเมนูกรอกข้อมูลด้านซ้าย (Sidebar) -->
+    <aside class="w-full md:w-[375px] bg-white border-r border-gray-300 shadow-xl flex flex-col no-print z-10 h-[52vh] md:h-screen shrink-0">
+        <div class="bg-blue-700 text-white p-4 shrink-0 shadow-md">
+            <h1 class="text-xl font-bold flex items-center gap-2">
+                <span>📝</span> ระบบสร้างใบปะหน้าข้อสอบ
+            </h1>
+            <p class="text-blue-100 text-xs mt-1">รองรับหลายห้อง อัปโหลดโลโก้ และปรับขนาดตัวอักษรได้ทุกบรรทัด</p>
+        </div>
+        
+        <div class="p-4 flex-1 overflow-y-auto custom-scrollbar space-y-4 text-sm font-sans">
+            <!-- ส่วนอัปโหลดและปรับแต่งโลโก้โรงเรียน -->
+            <div class="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-2.5">
+                <div class="flex items-center justify-between">
+                    <label class="font-bold text-emerald-900">🏫 โลโก้โรงเรียน</label>
+                    <label class="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 cursor-pointer">
+                        <input type="checkbox" x-model="showLogo" class="rounded accent-emerald-600">
+                        แสดงโลโก้
+                    </label>
+                </div>
+                <div class="flex items-center gap-2">
+                    <input id="logo-upload-input" type="file" accept="image/*" @change="handleLogoUpload($event)" class="hidden">
+                    <label for="logo-upload-input" class="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 px-3 rounded-lg text-center cursor-pointer shadow-sm transition">
+                        📤 อัปโหลดโลโก้
+                    </label>
+                    <button type="button" @click="resetLogo()" class="bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold py-2 px-3 rounded-lg transition">
+                        รีเซ็ต
+                    </button>
+                </div>
+                <div x-show="showLogo" class="space-y-1">
+                    <div class="flex justify-between text-xs text-emerald-800 font-semibold">
+                        <span>ขนาดโลโก้</span>
+                        <span x-text="logoWidth + ' px'"></span>
+                    </div>
+                    <input type="range" min="45" max="150" x-model.number="logoWidth" class="w-full h-1.5 accent-emerald-600 cursor-pointer">
+                </div>
+            </div>
+
+            <!-- ข้อมูลพื้นฐานการสอบ -->
+            <div class="grid grid-cols-2 gap-3">
+                <div>
+                    <label class="block font-bold text-gray-700 mb-1">ประเภทการสอบ</label>
+                    <select x-model="examType" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                        <option value="กลางภาค">กลางภาค</option>
+                        <option value="ปลายภาค">ปลายภาค</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="block font-bold text-gray-700 mb-1">ภาคเรียน/ปีการศึกษา</label>
+                    <input type="text" x-model="term" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                </div>
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">ชื่อวิชา</label>
+                <input type="text" x-model="subjectName" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">รหัสวิชา</label>
+                <input type="text" x-model="subjectCode" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <!-- ส่วนจัดการหลายห้องสอบ -->
+            <div class="p-3 bg-blue-50 border border-blue-200 rounded-lg space-y-2.5">
+                <div class="flex justify-between items-center">
+                    <label class="font-bold text-blue-900">ห้องสอบ (<span x-text="rooms.length"></span> ห้อง)</label>
+                    <button type="button" @click="addRoom()" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition">
+                        + เพิ่มห้อง
+                    </button>
+                </div>
+
+                <div class="space-y-2">
+                    <template x-for="(room, index) in rooms" :key="index">
+                        <div class="flex items-center gap-2 bg-white p-2 rounded-lg border border-blue-100 shadow-sm">
+                            <div class="flex-1">
+                                <label class="block text-[11px] font-bold text-gray-500 mb-0.5">ชั้น ม.</label>
+                                <input type="text" x-model="room.className" placeholder="เช่น 5/5" class="w-full border border-gray-300 rounded px-2 py-1 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                            </div>
+                            <div class="w-24">
+                                <label class="block text-[11px] font-bold text-gray-500 mb-0.5">จำนวนฉบับ</label>
+                                <input type="text" x-model="room.amount" placeholder="35" class="w-full border border-gray-300 rounded px-2 py-1 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                            </div>
+                            <button type="button" 
+                                    @click="removeRoom(index)" 
+                                    x-show="rooms.length > 1"
+                                    title="ลบห้องนี้"
+                                    class="mt-4 text-red-500 hover:text-red-700 hover:bg-red-50 p-1.5 rounded transition font-bold leading-none">
+                                ✕
+                            </button>
+                        </div>
+                    </template>
+                </div>
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">สอบวันที่</label>
+                <input type="date" x-model="examDateRaw" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">เวลาสอบ (เริ่ม - สิ้นสุด)</label>
+                <div class="flex items-center gap-2">
+                    <input type="time" x-model="startTime" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                    <span class="text-gray-500 font-bold">-</span>
+                    <input type="time" x-model="endTime" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                </div>
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">ชื่อครูผู้สอน</label>
+                <input type="text" x-model="teacherName" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">เบอร์โทรศัพท์</label>
+                <input type="text" x-model="teacherPhone" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+                <div>
+                    <label class="block font-bold text-gray-700 mb-1">เริ่มฝนข้อที่</label>
+                    <input type="text" x-model="startItem" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                </div>
+                <div>
+                    <label class="block font-bold text-gray-700 mb-1">ถึงข้อที่</label>
+                    <input type="text" x-model="endItem" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                </div>
+            </div>
+
+            <div>
+                <label class="block font-bold text-gray-700 mb-1">หมายเหตุ</label>
+                <input type="text" x-model="remarkText" class="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            </div>
+
+            <!-- ส่วนปรับขนาดตัวอักษรทุกบรรทัด -->
+            <div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                    <button type="button" @click="showFontControls = !showFontControls" class="font-bold text-indigo-900 flex items-center gap-1.5 text-left">
+                        <span>🔤 ปรับขนาดตัวอักษรทุกบรรทัด</span>
+                        <span class="text-xs text-indigo-600" x-text="showFontControls ? '▲' : '▼'"></span>
+                    </button>
+                </div>
+
+                <div x-show="showFontControls" x-transition class="space-y-2.5">
+                    <!-- ปุ่มลัดปรับพร้อมกัน + จัดพอดีหน้า + รีเซ็ต -->
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button type="button" @click="autoFitPage()" class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold py-1.5 px-2 rounded-lg shadow-sm transition">
+                            ✨ พอดีหน้าอัตโนมัติ
+                        </button>
+                        <button type="button" @click="resetFontSizes()" class="bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 text-xs font-bold py-1.5 px-2 rounded-lg transition">
+                            ↺ รีเซ็ตค่าเริ่มต้น
+                        </button>
+                    </div>
+
+                    <div class="flex items-center justify-between gap-2 bg-white p-2 rounded-lg border border-indigo-100">
+                        <span class="text-xs font-bold text-gray-600">ปรับทุกบรรทัดพร้อมกัน</span>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" @click="adjustAllFonts(-1)" class="px-2.5 py-1 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded font-bold text-xs transition">A-</button>
+                            <button type="button" @click="adjustAllFonts(1)" class="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-bold text-xs transition">A+</button>
+                        </div>
+                    </div>
+
+                    <!-- รายการสไลเดอร์ปรับขนาดแยกทีละบรรทัด -->
+                    <div class="space-y-2 max-h-72 overflow-y-auto custom-scrollbar pr-1">
+                        <template x-for="item in fontSizeItems" :key="item.key">
+                            <div class="bg-white p-2 rounded-lg border border-indigo-100 shadow-sm space-y-1">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="text-[11px] font-bold text-gray-700 truncate" x-text="item.label"></span>
+                                    <div class="flex items-center gap-1 shrink-0">
+                                        <button type="button" @click="stepFontSize(item.key, -1, item.min, item.max)" class="w-5 h-5 flex items-center justify-center rounded bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs">-</button>
+                                        <span class="text-[11px] font-bold text-indigo-700 w-9 text-center" x-text="fontSizes[item.key] + 'pt'"></span>
+                                        <button type="button" @click="stepFontSize(item.key, 1, item.min, item.max)" class="w-5 h-5 flex items-center justify-center rounded bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs">+</button>
+                                    </div>
+                                </div>
+                                <input type="range" 
+                                       :min="item.min" 
+                                       :max="item.max" 
+                                       x-model.number="fontSizes[item.key]" 
+                                       class="w-full h-1.5 accent-indigo-600 cursor-pointer">
+                            </div>
+                        </template>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="p-3 bg-yellow-50 text-yellow-800 rounded-lg border border-yellow-200 text-xs">
+                <strong>คำแนะนำ:</strong> หากข้อความยาวมากและล้นขอบ ให้กดปุ่ม <b>"✨ พอดีหน้าอัตโนมัติ"</b> หรือปรับขนาดเฉพาะบรรทัดนั้นได้ทันที แนะนำให้สั่ง <b>"พิมพ์ / บันทึก PDF"</b> เพื่อความสมบูรณ์ 100%
+            </div>
+        </div>
+        
+        <!-- ปุ่มคำสั่งด้านล่าง Sidebar -->
+        <div class="p-4 bg-gray-50 border-t border-gray-200 shrink-0 space-y-2 font-sans">
+            <button @click="downloadPdf()" 
+                    :disabled="isGeneratingPdf"
+                    class="w-full bg-green-600 hover:bg-green-700 disabled:bg-green-400 text-white font-bold py-2.5 px-4 rounded-lg shadow transition flex items-center justify-center gap-2">
+                <span x-show="!isGeneratingPdf">📥 ดาวน์โหลด PDF โดยตรง (<span x-text="rooms.length"></span> หน้า)</span>
+                <span x-show="isGeneratingPdf" style="display: none;">⏳ กำลังสร้าง PDF...</span>
+            </button>
+            <button @click="handlePrint()" class="w-full bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold py-2 px-4 rounded-lg shadow-sm border border-emerald-300 transition flex items-center justify-center gap-2 text-sm">
+                🖨️ สั่งพิมพ์ / Print (<span x-text="rooms.length"></span> หน้า)
+            </button>
+            <button @click="exportWord()" class="w-full bg-blue-100 hover:bg-blue-200 text-blue-700 font-bold py-2 px-4 rounded-lg shadow-sm border border-blue-300 transition flex items-center justify-center gap-2 text-sm">
+                📄 ส่งออกไฟล์ Word (.doc)
+            </button>
+            <button @click="toggleAdminModal()" class="w-full pt-1 text-xs text-gray-500 hover:text-gray-800 underline transition flex items-center justify-center gap-1">
+                👑 ดูประวัติการใช้งาน (Admin)
+            </button>
+        </div>
+    </aside>
+
+    <!-- พื้นที่แสดงตัวอย่างกระดาษ A4 แนวนอน (Print Area) -->
+    <main class="flex-1 overflow-auto custom-scrollbar p-6 md:p-8 print-area" style="font-family: 'TH Sarabun New', 'TH Sarabun PSK', 'Sarabun', sans-serif;">
+        <div id="export-content" class="flex flex-col items-center gap-8">
+            <template x-for="(room, index) in rooms" :key="index">
+                <div class="a4-page relative">
+                    <div class="full-page">
+                        
+                        <!-- โลโก้โรงเรียนมุมซ้ายบน (ใช้โลโก้ที่อัปโหลด หรือ SVG เริ่มต้นเพื่อไม่ติดปัญหา CORS ตอนสร้าง PDF) -->
+                        <img x-show="showLogo && hasCustomLogo"
+                             :src="logoUrl" 
+                             :style="'width: ' + logoWidth + 'px'"
+                             alt="โลโก้โรงเรียน" 
+                             class="logo-img">
+                        <div x-show="showLogo && !hasCustomLogo"
+                             :style="'width: ' + logoWidth + 'px'"
+                             class="logo-img flex items-center justify-center">
+                            <svg viewBox="0 0 100 120" class="w-full h-auto" aria-label="โลโก้โรงเรียนเริ่มต้น">
+                                <rect x="4" y="4" width="92" height="112" rx="14" fill="#f0fdf4" stroke="#15803d" stroke-width="4"/>
+                                <circle cx="50" cy="46" r="24" fill="#dcfce7" stroke="#15803d" stroke-width="3"/>
+                                <path d="M36 46 L50 32 L64 46 L50 60 Z" fill="#15803d"/>
+                                <text x="50" y="92" text-anchor="middle" fill="#15803d" font-size="18" font-weight="bold" font-family="Sarabun, sans-serif">LOGO</text>
+                            </svg>
+                        </div>
+                        
+                        <!-- ส่วนหัวกระดาษ (เว้นระยะซ้าย-ขวาป้องกันการทับโลโก้) -->
+                        <div class="text-center space-y-0.5 px-20">
+                            <div class="font-bold leading-[1.15] break-words" :style="'font-size: ' + fontSizes.line1 + 'pt'">
+                                แบบทดสอบ<span x-text="examType"></span> ภาคเรียนที่ <span x-text="term"></span>
+                            </div>
+                            <div class="font-bold leading-[1.15] break-words" :style="'font-size: ' + fontSizes.line2 + 'pt'">
+                                <span class="mr-8">วิชา<span x-text="subjectName"></span></span>
+                                <span>รหัสวิชา <span x-text="subjectCode"></span></span>
+                            </div>
+                            <div class="font-bold leading-[1.15] break-words" :style="'font-size: ' + fontSizes.line3 + 'pt'">
+                                <span class="mr-12">ชั้นมัธยมศึกษาปีที่ <span x-text="room.className"></span></span>
+                                <span>จำนวน <span x-text="room.amount"></span> ฉบับ</span>
+                            </div>
+                            <div class="font-bold leading-[1.15] pt-0.5 break-words" :style="'font-size: ' + fontSizes.line4 + 'pt'">
+                                สอบวันที่ <span x-text="formattedExamDate"></span>
+                            </div>
+                            <div class="font-bold leading-[1.15] break-words" :style="'font-size: ' + fontSizes.line5 + 'pt'">
+                                เวลา <span x-text="formattedExamTime"></span>
+                            </div>
+                        </div>
+
+                        <!-- ส่วนสรุปยอดนักเรียน -->
+                        <div class="flex justify-center flex-wrap gap-x-10 gap-y-1 font-bold leading-[1.25]" :style="'font-size: ' + fontSizes.summary + 'pt'">
+                            <div>จำนวนนักเรียนทั้งหมด<span class="dotted-line w-dot-num"></span>คน</div>
+                            <div>เข้าสอบ<span class="dotted-line w-dot-num"></span>คน</div>
+                            <div>ขาดสอบ<span class="dotted-line w-dot-num"></span>คน</div>
+                        </div>
+
+                        <!-- รายชื่อผู้ขาดสอบ 2 คอลัมน์ (1-6) -->
+                        <div class="flex pl-[20px] font-bold leading-[1.25]" :style="'font-size: ' + fontSizes.absent + 'pt'">
+                            <div class="w-44 shrink-0">รายชื่อผู้ขาดสอบ</div>
+                            <div class="flex-1 grid grid-cols-2 gap-y-2 gap-x-6 font-normal">
+                                <div>1 <span class="dotted-line w-dot-name"></span></div>
+                                <div>2 <span class="dotted-line w-dot-name"></span></div>
+                                <div>3 <span class="dotted-line w-dot-name"></span></div>
+                                <div>4 <span class="dotted-line w-dot-name"></span></div>
+                                <div>5 <span class="dotted-line w-dot-name"></span></div>
+                                <div>6 <span class="dotted-line w-dot-name"></span></div>
+                            </div>
+                        </div>
+
+                        <!-- ส่วนลายเซ็นกรรมการคุมสอบ และข้อมูลครูผู้สอน -->
+                        <div class="flex justify-between items-end px-5 gap-4">
+                            <div class="space-y-3 font-bold leading-[1.25] shrink-0" :style="'font-size: ' + fontSizes.proctor + 'pt'">
+                                <div>
+                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign"></span>
+                                </div>
+                                <div>
+                                    กรรมการคุมสอบ <span class="dotted-line w-dot-sign"></span>
+                                </div>
+                            </div>
+                            <div class="space-y-1 text-right">
+                                <div class="font-bold leading-[1.2] break-words" :style="'font-size: ' + fontSizes.teacher + 'pt'">
+                                    ครูผู้สอน <span x-text="teacherName"></span> โทร. <span x-text="teacherPhone"></span>
+                                </div>
+                                <div class="font-bold leading-[1.15]" :style="'font-size: ' + fontSizes.startItemLabel + 'pt'">
+                                    เริ่มฝน ตั้งแต่ข้อที่ <span :style="'font-size: ' + fontSizes.startItemNum + 'pt'"><span x-text="startItem"></span>-<span x-text="endItem"></span></span>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- หมายเหตุท้ายกระดาษ -->
+                        <div class="text-center font-bold leading-[1.2] break-words px-2" :style="'font-size: ' + fontSizes.remark + 'pt'">
+                            <span class="text-red-600">หมายเหตุ</span> <span x-text="remarkText"></span>
+                        </div>
+
+                    </div>
+                </div>
+            </template>
+        </div>
+    </main>
+
+</body>
+</html>
