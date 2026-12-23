@@ -117,13 +117,15 @@
             box-sizing: border-box;
         }
 
-        /* เส้นประสำหรับกรอกข้อมูลด้วยมือ */
+        /* เส้นประสำหรับกรอกข้อมูลด้วยมือ (ยกให้ตรงฐานบรรทัดข้อความทั้งหน้าตัวอย่าง พิมพ์ และ PDF) */
         .dotted-line {
             border-bottom: 1.5px dotted #000;
             display: inline-block;
             line-height: 1;
             margin: 0 4px;
             vertical-align: baseline;
+            position: relative;
+            top: -0.23em;
         }
 
         .w-dot-num { width: 55px; }
